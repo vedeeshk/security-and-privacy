@@ -208,7 +208,7 @@ def unlock():
 
         return f"Door {lock_state['status'].capitalize()}"
 
-    # ❌ Invalid token
+    # invalid token
     else:
         request_log.append({
             "message": f"[{timestamp}] INVALID TOKEN ATTEMPT",
