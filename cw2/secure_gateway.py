@@ -1,0 +1,469 @@
+import hmac
+import hashlib
+import json
+import time
+from collections import deque
+from flask import Flask, request, jsonify, render_template_string
+
+app = Flask(__name__)
+
+# Demo credentials
+VALID_TOKEN = "iot-static-token-2024"
+SHARED_SECRET = b"super-secret-hmac-key"
+
+# Replay protection
+USED_NONCES = set()
+NONCE_QUEUE = deque(maxlen=100)
+
+# Freshness window in seconds
+MAX_TIME_SKEW = 10
+
+# Allowed actions only
+ALLOWED_ACTIONS = {"lock", "unlock"}
+
+# Device state
+lock_state = {
+    "status": "locked",
+    "last_changed": None,
+    "last_changed_by": None
+}
+
+request_log = []
+
+UI = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>Secure Smart Lock Control Gateway</title>
+    <meta http-equiv="refresh" content="2">
+    <style>
+        :root {
+            --bg: #050505;
+            --panel: #0a0a0a;
+            --border: rgba(255,255,255,0.08);
+            --text: #f5f5f5;
+            --muted: #a3a3a3;
+            --muted-2: #7a7a7a;
+            --success: #4ade80;
+            --danger: #f87171;
+            --shadow: 0 10px 30px rgba(0,0,0,0.2);
+            --radius: 24px;
+        }
+
+        * { box-sizing: border-box; }
+
+        html, body {
+            margin: 0;
+            padding: 0;
+            background: var(--bg);
+            color: var(--text);
+            font-family: Inter, Arial, sans-serif;
+        }
+
+        .page {
+            max-width: 1080px;
+            margin: 0 auto;
+            padding: 28px 24px 48px;
+        }
+
+        .nav {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 10px 0 28px;
+        }
+
+        .brand {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            font-weight: 600;
+            font-size: 1rem;
+        }
+
+        .brand-dot {
+            width: 18px;
+            height: 18px;
+            border-radius: 999px;
+            background: linear-gradient(135deg, #2563eb, #14b8a6);
+        }
+
+        .nav-links {
+            display: flex;
+            gap: 28px;
+            color: var(--muted);
+            font-size: 0.95rem;
+        }
+
+        .shell {
+            border: 1px solid var(--border);
+            border-radius: 28px;
+            background: linear-gradient(180deg, rgba(255,255,255,0.015), rgba(255,255,255,0.005));
+            box-shadow: var(--shadow);
+            padding: 42px;
+        }
+
+        .hero h1 {
+            margin: 0 0 12px;
+            font-size: 3.4rem;
+            line-height: 1.05;
+            letter-spacing: -0.05em;
+            font-weight: 700;
+            max-width: 760px;
+        }
+
+        .hero p {
+            margin: 0;
+            max-width: 520px;
+            font-size: 1rem;
+            line-height: 1.6;
+            color: var(--muted);
+        }
+
+        .hero-actions {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 28px;
+            margin-top: 28px;
+            margin-bottom: 30px;
+            color: var(--text);
+            font-size: 0.95rem;
+        }
+
+        .hero-action {
+            color: var(--text);
+            opacity: 0.95;
+        }
+
+        .grid {
+            display: grid;
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+            gap: 16px;
+            margin-top: 8px;
+        }
+
+        .mini-card {
+            background: rgba(255,255,255,0.02);
+            border: 1px solid var(--border);
+            border-radius: 18px;
+            padding: 20px;
+        }
+
+        .mini-top {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            margin-bottom: 16px;
+        }
+
+        .icon-wrap {
+            width: 34px;
+            height: 34px;
+            border-radius: 10px;
+            background: #161616;
+            border: 1px solid rgba(255,255,255,0.06);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: #f3f4f6;
+            font-size: 0.9rem;
+        }
+
+        .mini-title {
+            font-size: 1.05rem;
+            font-weight: 600;
+        }
+
+        .mini-card p {
+            margin: 0;
+            color: var(--muted);
+            font-size: 0.94rem;
+            line-height: 1.55;
+        }
+
+        .status-value {
+            margin-top: 12px;
+            font-size: 1.8rem;
+            font-weight: 700;
+            letter-spacing: -0.04em;
+        }
+
+        .locked { color: var(--success); }
+        .unlocked { color: var(--danger); }
+
+        .muted-small {
+            margin-top: 8px;
+            color: var(--muted-2);
+            font-size: 0.84rem;
+            line-height: 1.5;
+        }
+
+        .log-section {
+            margin-top: 28px;
+            border-top: 1px solid rgba(255,255,255,0.06);
+            padding-top: 22px;
+        }
+
+        .log-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 16px;
+        }
+
+        .log-header h2 {
+            margin: 0;
+            font-size: 1rem;
+            font-weight: 600;
+        }
+
+        .log-sub {
+            color: var(--muted-2);
+            font-size: 0.88rem;
+        }
+
+        .log-wrap {
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+            max-height: 260px;
+            overflow-y: auto;
+            padding-right: 4px;
+        }
+
+        .log-entry {
+            border: 1px solid var(--border);
+            border-radius: 14px;
+            padding: 12px 14px;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+            font-size: 0.84rem;
+            line-height: 1.5;
+            background: rgba(255,255,255,0.015);
+        }
+
+        .log-entry.ok {
+            color: #dcfce7;
+            border-left: 3px solid var(--success);
+        }
+
+        .log-entry.bad {
+            color: #fee2e2;
+            border-left: 3px solid var(--danger);
+        }
+
+        .empty {
+            color: var(--muted);
+            font-size: 0.94rem;
+            padding: 10px 0;
+        }
+
+        .footer {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 16px;
+            color: var(--muted-2);
+            font-size: 0.9rem;
+            margin-top: 26px;
+        }
+
+        .footer-links {
+            display: flex;
+            gap: 22px;
+        }
+
+        @media (max-width: 900px) {
+            .hero h1 { font-size: 2.4rem; }
+            .grid { grid-template-columns: 1fr; }
+            .nav { flex-direction: column; align-items: flex-start; gap: 14px; }
+            .footer { flex-direction: column; align-items: flex-start; }
+            .shell { padding: 28px; }
+        }
+    </style>
+</head>
+<body>
+    <div class="page">
+        <div class="nav">
+            <div class="brand">
+                <div class="brand-dot"></div>
+                <span>Secure Gateway</span>
+            </div>
+            <div class="nav-links">
+                <span>Overview</span>
+                <span>Prototype</span>
+                <span>Logs</span>
+            </div>
+        </div>
+
+        <div class="shell">
+            <div class="hero">
+                <h1>Secure Smart Lock Control Gateway</h1>
+                <p>Prototype gateway for defended smart home device control.</p>
+
+                <div class="hero-actions">
+                    <div class="hero-action">Signed requests</div>
+                    <div class="hero-action">Replay protection</div>
+                    <div class="hero-action">Safe command validation</div>
+                </div>
+            </div>
+
+            <div class="grid">
+                <div class="mini-card">
+                    <div class="mini-top">
+                        <div class="icon-wrap">🔒</div>
+                        <div class="mini-title">Lock Status</div>
+                    </div>
+                    <p>Current protected device state.</p>
+                    <div class="status-value {% if status == 'locked' %}locked{% else %}unlocked{% endif %}">
+                        {{ status }}
+                    </div>
+                    <div class="muted-small">
+                        Last changed:
+                        {{ last_changed if last_changed else "Not yet changed" }}
+                        by {{ last_changed_by if last_changed_by else "N/A" }}
+                    </div>
+                </div>
+
+                <div class="mini-card">
+                    <div class="mini-top">
+                        <div class="icon-wrap">✓</div>
+                        <div class="mini-title">Security Controls</div>
+                    </div>
+                    <p>HTTPS, token validation, HMAC signatures, and nonce checks.</p>
+                </div>
+
+                <div class="mini-card">
+                    <div class="mini-top">
+                        <div class="icon-wrap">i</div>
+                        <div class="mini-title">Threat Coverage</div>
+                    </div>
+                    <p>MITM interception, token replay, and command injection.</p>
+                </div>
+            </div>
+
+            <div class="log-section">
+                <div class="log-header">
+                    <h2>Gateway Log</h2>
+                    <div class="log-sub">Accepted and rejected requests</div>
+                </div>
+
+                <div class="log-wrap">
+                    {% for entry in log %}
+                        <div class="log-entry {{ entry.type }}">{{ entry.message }}</div>
+                    {% endfor %}
+                    {% if not log %}
+                        <div class="empty">No requests processed yet.</div>
+                    {% endif %}
+                </div>
+            </div>
+        </div>
+
+        <div class="footer">
+            <div>© 2026 Secure Smart Lock Control Gateway.</div>
+            <div class="footer-links">
+                <span>GitHub</span>
+                <span>Demo</span>
+            </div>
+        </div>
+    </div>
+</body>
+</html>
+"""
+
+def log_event(message, event_type="ok"):
+    timestamp = time.strftime("%H:%M:%S")
+    request_log.append({
+        "message": f"[{timestamp}] {message}",
+        "type": event_type
+    })
+    if len(request_log) > 50:
+        request_log.pop(0)
+
+def canonical_message(token, timestamp, nonce, body):
+    body_json = json.dumps(body, sort_keys=True, separators=(",", ":"))
+    return f"{token}|{timestamp}|{nonce}|{body_json}".encode()
+
+def verify_signature(token, timestamp, nonce, body, signature):
+    message = canonical_message(token, timestamp, nonce, body)
+    expected = hmac.new(SHARED_SECRET, message, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, signature)
+
+def mark_nonce_used(nonce):
+    USED_NONCES.add(nonce)
+    NONCE_QUEUE.append(nonce)
+    while len(USED_NONCES) > NONCE_QUEUE.maxlen:
+        oldest = NONCE_QUEUE.popleft()
+        USED_NONCES.discard(oldest)
+
+@app.route("/")
+def dashboard():
+    return render_template_string(
+        UI,
+        status=lock_state["status"],
+        last_changed=lock_state["last_changed"],
+        last_changed_by=lock_state["last_changed_by"],
+        log=list(reversed(request_log[-20:]))
+    )
+
+@app.route("/secure/status", methods=["GET"])
+def status():
+    return jsonify(lock_state), 200
+
+@app.route("/secure/control", methods=["POST"])
+def secure_control():
+    auth = request.headers.get("Authorization", "")
+    signature = request.headers.get("X-Signature", "")
+    timestamp_header = request.headers.get("X-Timestamp", "")
+    nonce = request.headers.get("X-Nonce", "")
+
+    data = request.get_json(silent=True) or {}
+    action = data.get("action", "")
+
+    if auth != f"Bearer {VALID_TOKEN}":
+        log_event("Rejected request: invalid token", "bad")
+        return jsonify({"status": "error", "message": "Invalid token"}), 401
+
+    try:
+        timestamp_value = int(timestamp_header)
+    except ValueError:
+        log_event("Rejected request: invalid timestamp format", "bad")
+        return jsonify({"status": "error", "message": "Invalid timestamp"}), 400
+
+    current_time = int(time.time())
+    if abs(current_time - timestamp_value) > MAX_TIME_SKEW:
+        log_event("Rejected request: stale or future timestamp", "bad")
+        return jsonify({"status": "error", "message": "Request expired"}), 401
+
+    if nonce in USED_NONCES:
+        log_event("Rejected request: replayed nonce detected", "bad")
+        return jsonify({"status": "error", "message": "Replay detected"}), 401
+
+    if not verify_signature(VALID_TOKEN, timestamp_value, nonce, data, signature):
+        log_event("Rejected request: HMAC signature verification failed", "bad")
+        return jsonify({"status": "error", "message": "Invalid signature"}), 401
+
+    if action not in ALLOWED_ACTIONS:
+        log_event(f"Rejected request: disallowed action '{action}'", "bad")
+        return jsonify({"status": "error", "message": "Invalid action"}), 400
+
+    mark_nonce_used(nonce)
+
+    lock_state["status"] = "locked" if action == "lock" else "unlocked"
+    lock_state["last_changed"] = time.strftime("%H:%M:%S")
+    lock_state["last_changed_by"] = "secure gateway"
+
+    log_event(f"Accepted valid request: action={action}", "ok")
+    return jsonify({
+        "status": "success",
+        "message": f"Door {lock_state['status']}",
+        "device_state": lock_state["status"]
+    }), 200
+
+if __name__ == "__main__":
+    print("=" * 70)
+    print("Secure Smart Lock Control Gateway")
+    print("HTTPS dashboard: https://127.0.0.1:8443/")
+    print("Secure API:      https://127.0.0.1:8443/secure/control")
+    print("=" * 70)
+    app.run(host="127.0.0.1", port=8443, ssl_context="adhoc", debug=False)
