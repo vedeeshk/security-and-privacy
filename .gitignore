@@ -209,3 +209,7 @@ venv/
 __pycache__/
 *.pyc
 .DS_Store
+
+
+key.pem
+cert.pem

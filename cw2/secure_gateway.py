@@ -2,7 +2,7 @@ import hmac
 import hashlib
 import json
 import time
-from collections import deque
+from collections import deque, defaultdict
 from flask import Flask, request, jsonify, render_template_string
 
 app = Flask(__name__)
@@ -13,13 +13,21 @@ SHARED_SECRET = b"super-secret-hmac-key"
 
 # Replay protection
 USED_NONCES = set()
-NONCE_QUEUE = deque(maxlen=100)
+NONCE_QUEUE = deque(maxlen=200)
 
 # Freshness window in seconds
 MAX_TIME_SKEW = 10
 
 # Allowed actions only
 ALLOWED_ACTIONS = {"lock", "unlock"}
+
+# Rate limiting / anomaly detection
+RATE_LIMIT_WINDOW = 10          # seconds
+RATE_LIMIT_MAX_REQUESTS = 5     # max requests in window
+BLOCK_DURATION = 30             # seconds
+
+REQUEST_HISTORY = defaultdict(deque)   # ip -> deque[timestamps]
+BLOCKED_IPS = {}                       # ip -> unblock_time
 
 # Device state
 lock_state = {
@@ -36,7 +44,7 @@ UI = """
 <head>
     <meta charset="utf-8">
     <title>Secure Smart Lock Control Gateway</title>
-    <meta http-equiv="refresh" content="2">
+    <meta http-equiv="refresh" content="3">
     <style>
         :root {
             --bg: #050505;
@@ -47,8 +55,8 @@ UI = """
             --muted-2: #7a7a7a;
             --success: #4ade80;
             --danger: #f87171;
+            --warn: #fbbf24;
             --shadow: 0 10px 30px rgba(0,0,0,0.2);
-            --radius: 24px;
         }
 
         * { box-sizing: border-box; }
@@ -106,7 +114,7 @@ UI = """
 
         .hero h1 {
             margin: 0 0 12px;
-            font-size: 3.4rem;
+            font-size: 3.2rem;
             line-height: 1.05;
             letter-spacing: -0.05em;
             font-weight: 700;
@@ -115,7 +123,7 @@ UI = """
 
         .hero p {
             margin: 0;
-            max-width: 520px;
+            max-width: 560px;
             font-size: 1rem;
             line-height: 1.6;
             color: var(--muted);
@@ -131,14 +139,9 @@ UI = """
             font-size: 0.95rem;
         }
 
-        .hero-action {
-            color: var(--text);
-            opacity: 0.95;
-        }
-
         .grid {
             display: grid;
-            grid-template-columns: repeat(3, minmax(0, 1fr));
+            grid-template-columns: repeat(4, minmax(0, 1fr));
             gap: 16px;
             margin-top: 8px;
         }
@@ -191,6 +194,8 @@ UI = """
 
         .locked { color: var(--success); }
         .unlocked { color: var(--danger); }
+        .healthy { color: var(--success); }
+        .alert { color: var(--warn); }
 
         .muted-small {
             margin-top: 8px;
@@ -227,7 +232,7 @@ UI = """
             display: flex;
             flex-direction: column;
             gap: 10px;
-            max-height: 260px;
+            max-height: 320px;
             overflow-y: auto;
             padding-right: 4px;
         }
@@ -252,6 +257,11 @@ UI = """
             border-left: 3px solid var(--danger);
         }
 
+        .log-entry.alert {
+            color: #fde68a;
+            border-left: 3px solid var(--warn);
+        }
+
         .empty {
             color: var(--muted);
             font-size: 0.94rem;
@@ -273,12 +283,19 @@ UI = """
             gap: 22px;
         }
 
-        @media (max-width: 900px) {
+        @media (max-width: 980px) {
             .hero h1 { font-size: 2.4rem; }
-            .grid { grid-template-columns: 1fr; }
+            .grid { grid-template-columns: 1fr 1fr; }
+        }
+
+        @media (max-width: 900px) {
             .nav { flex-direction: column; align-items: flex-start; gap: 14px; }
             .footer { flex-direction: column; align-items: flex-start; }
             .shell { padding: 28px; }
+        }
+
+        @media (max-width: 640px) {
+            .grid { grid-template-columns: 1fr; }
         }
     </style>
 </head>
@@ -302,9 +319,10 @@ UI = """
                 <p>Prototype gateway for defended smart home device control.</p>
 
                 <div class="hero-actions">
-                    <div class="hero-action">Signed requests</div>
-                    <div class="hero-action">Replay protection</div>
-                    <div class="hero-action">Safe command validation</div>
+                    <div>Signed requests</div>
+                    <div>Replay protection</div>
+                    <div>Rate limiting</div>
+                    <div>Anomaly logging</div>
                 </div>
             </div>
 
@@ -330,7 +348,15 @@ UI = """
                         <div class="icon-wrap">✓</div>
                         <div class="mini-title">Security Controls</div>
                     </div>
-                    <p>HTTPS, token validation, HMAC signatures, and nonce checks.</p>
+                    <p>TLS, token validation, HMAC signatures, nonce checks, and timestamp freshness.</p>
+                </div>
+
+                <div class="mini-card">
+                    <div class="mini-top">
+                        <div class="icon-wrap">⚠</div>
+                        <div class="mini-title">Monitoring</div>
+                    </div>
+                    <p>Sliding-window rate limiting and security-event logging for suspicious traffic.</p>
                 </div>
 
                 <div class="mini-card">
@@ -338,14 +364,14 @@ UI = """
                         <div class="icon-wrap">i</div>
                         <div class="mini-title">Threat Coverage</div>
                     </div>
-                    <p>MITM interception, token replay, and command injection.</p>
+                    <p>MITM interception, token replay, tampering, and command injection.</p>
                 </div>
             </div>
 
             <div class="log-section">
                 <div class="log-header">
                     <h2>Gateway Log</h2>
-                    <div class="log-sub">Accepted and rejected requests</div>
+                    <div class="log-sub">Accepted, rejected, and alerted requests</div>
                 </div>
 
                 <div class="log-wrap">
@@ -377,7 +403,7 @@ def log_event(message, event_type="ok"):
         "message": f"[{timestamp}] {message}",
         "type": event_type
     })
-    if len(request_log) > 50:
+    if len(request_log) > 80:
         request_log.pop(0)
 
 def canonical_message(token, timestamp, nonce, body):
@@ -396,6 +422,39 @@ def mark_nonce_used(nonce):
         oldest = NONCE_QUEUE.popleft()
         USED_NONCES.discard(oldest)
 
+def cleanup_request_history(ip, now):
+    window = REQUEST_HISTORY[ip]
+    while window and now - window[0] > RATE_LIMIT_WINDOW:
+        window.popleft()
+
+def is_ip_blocked(ip, now):
+    unblock_time = BLOCKED_IPS.get(ip)
+    if unblock_time is None:
+        return False
+    if now >= unblock_time:
+        del BLOCKED_IPS[ip]
+        log_event(f"Rate-limit block expired for IP {ip}", "alert")
+        return False
+    return True
+
+def apply_rate_limit(ip, now):
+    if is_ip_blocked(ip, now):
+        remaining = int(BLOCKED_IPS[ip] - now)
+        return False, remaining
+
+    cleanup_request_history(ip, now)
+    REQUEST_HISTORY[ip].append(now)
+
+    if len(REQUEST_HISTORY[ip]) > RATE_LIMIT_MAX_REQUESTS:
+        BLOCKED_IPS[ip] = now + BLOCK_DURATION
+        log_event(
+            f"ALERT: IP {ip} blocked for {BLOCK_DURATION}s due to excessive requests",
+            "alert"
+        )
+        return False, BLOCK_DURATION
+
+    return True, 0
+
 @app.route("/")
 def dashboard():
     return render_template_string(
@@ -403,7 +462,7 @@ def dashboard():
         status=lock_state["status"],
         last_changed=lock_state["last_changed"],
         last_changed_by=lock_state["last_changed_by"],
-        log=list(reversed(request_log[-20:]))
+        log=list(reversed(request_log[-25:]))
     )
 
 @app.route("/secure/status", methods=["GET"])
@@ -412,6 +471,21 @@ def status():
 
 @app.route("/secure/control", methods=["POST"])
 def secure_control():
+    ip = request.remote_addr or "unknown"
+    now = time.time()
+
+    allowed, block_remaining = apply_rate_limit(ip, now)
+    if not allowed:
+        if ip in BLOCKED_IPS:
+            log_event(
+                f"Rejected request from {ip}: rate limit active ({block_remaining}s remaining)",
+                "alert"
+            )
+            return jsonify({
+                "status": "error",
+                "message": f"Rate limit exceeded. Retry in {block_remaining}s"
+            }), 429
+
     auth = request.headers.get("Authorization", "")
     signature = request.headers.get("X-Signature", "")
     timestamp_header = request.headers.get("X-Timestamp", "")
@@ -421,30 +495,30 @@ def secure_control():
     action = data.get("action", "")
 
     if auth != f"Bearer {VALID_TOKEN}":
-        log_event("Rejected request: invalid token", "bad")
+        log_event(f"Rejected request from {ip}: invalid token", "bad")
         return jsonify({"status": "error", "message": "Invalid token"}), 401
 
     try:
         timestamp_value = int(timestamp_header)
     except ValueError:
-        log_event("Rejected request: invalid timestamp format", "bad")
+        log_event(f"Rejected request from {ip}: invalid timestamp format", "bad")
         return jsonify({"status": "error", "message": "Invalid timestamp"}), 400
 
     current_time = int(time.time())
     if abs(current_time - timestamp_value) > MAX_TIME_SKEW:
-        log_event("Rejected request: stale or future timestamp", "bad")
+        log_event(f"Rejected request from {ip}: stale or future timestamp", "bad")
         return jsonify({"status": "error", "message": "Request expired"}), 401
 
     if nonce in USED_NONCES:
-        log_event("Rejected request: replayed nonce detected", "bad")
+        log_event(f"Rejected request from {ip}: replayed nonce detected", "bad")
         return jsonify({"status": "error", "message": "Replay detected"}), 401
 
     if not verify_signature(VALID_TOKEN, timestamp_value, nonce, data, signature):
-        log_event("Rejected request: HMAC signature verification failed", "bad")
+        log_event(f"Rejected request from {ip}: HMAC signature verification failed", "bad")
         return jsonify({"status": "error", "message": "Invalid signature"}), 401
 
     if action not in ALLOWED_ACTIONS:
-        log_event(f"Rejected request: disallowed action '{action}'", "bad")
+        log_event(f"Rejected request from {ip}: disallowed action '{action}'", "bad")
         return jsonify({"status": "error", "message": "Invalid action"}), 400
 
     mark_nonce_used(nonce)
@@ -453,7 +527,7 @@ def secure_control():
     lock_state["last_changed"] = time.strftime("%H:%M:%S")
     lock_state["last_changed_by"] = "secure gateway"
 
-    log_event(f"Accepted valid request: action={action}", "ok")
+    log_event(f"Accepted valid request from {ip}: action={action}", "ok")
     return jsonify({
         "status": "success",
         "message": f"Door {lock_state['status']}",
@@ -465,5 +539,12 @@ if __name__ == "__main__":
     print("Secure Smart Lock Control Gateway")
     print("HTTPS dashboard: https://127.0.0.1:8443/")
     print("Secure API:      https://127.0.0.1:8443/secure/control")
+    print("TLS mode:        Explicit self-signed certificate")
     print("=" * 70)
-    app.run(host="127.0.0.1", port=8443, ssl_context="adhoc", debug=False)
+
+    app.run(
+        host="127.0.0.1",
+        port=8443,
+        ssl_context=("cert.pem", "key.pem"),
+        debug=False
+    )
