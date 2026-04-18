@@ -12,7 +12,7 @@ URL = "https://127.0.0.1:8443/secure/control"
 def build_signature(token, timestamp, nonce, body):
     body_json = json.dumps(body, sort_keys=True, separators=(",", ":"))
     message = f"{token}|{timestamp}|{nonce}|{body_json}".encode()
-    return hmac.new(SHARED_SECRET, message, hashlib.sha256).hexdigest()
+    return hmac.new(SHARED_SECRET, message, hashlib.sha3_256).hexdigest()
 
 payload = {"action": "unlock; REBOOT"}
 timestamp_value = int(time.time())

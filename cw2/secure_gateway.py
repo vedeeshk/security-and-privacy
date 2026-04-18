@@ -457,7 +457,7 @@ def canonical_message(token, timestamp, nonce, body):
 
 def verify_signature(token, timestamp, nonce, body, signature):
     message = canonical_message(token, timestamp, nonce, body)
-    expected = hmac.new(SHARED_SECRET, message, hashlib.sha256).hexdigest()
+    expected = hmac.new(SHARED_SECRET, message, hashlib.sha3_256).hexdigest()
     return hmac.compare_digest(expected, signature)
 
 def mark_nonce_used(nonce):

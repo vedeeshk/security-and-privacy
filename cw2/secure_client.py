@@ -25,7 +25,7 @@ ALLOWED_ACTIONS = {
 def build_signature(token, timestamp, nonce, body):
     body_json = json.dumps(body, sort_keys=True, separators=(",", ":"))
     message = f"{token}|{timestamp}|{nonce}|{body_json}".encode()
-    return hmac.new(SHARED_SECRET, message, hashlib.sha256).hexdigest()
+    return hmac.new(SHARED_SECRET, message, hashlib.sha3_256).hexdigest()
 
 action = sys.argv[1] if len(sys.argv) > 1 else "unlock_door"
 
